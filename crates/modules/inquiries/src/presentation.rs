@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, Extension, Path, Query, State};
 use axum::http::header::CACHE_CONTROL;
@@ -7,7 +8,7 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::Value;
-use tki_http_common::{client_ip_key, AppError, CursorPage, CursorQuery, RateLimiter};
+use tki_http_common::{client_ip_key_with_header, AppError, CursorPage, CursorQuery, RateLimiter};
 use tki_iam::presentation::{request_id_from, require_permission};
 use tki_iam::IamService;
 use utoipa::{IntoParams, ToSchema};
@@ -22,6 +23,7 @@ pub struct InquiriesState {
     pub iam: IamService,
     pub submit_limiter: RateLimiter,
     pub trust_proxy: bool,
+    pub trust_proxy_header: Arc<str>,
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -94,10 +96,11 @@ pub async fn create_inquiry_handler(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(payload): Json<Value>,
 ) -> Result<(StatusCode, HeaderMap, Json<InquiryReceipt>), AppError> {
-    let key = client_ip_key(
+    let key = client_ip_key_with_header(
         &headers,
         connect_info.as_ref().map(|Extension(ci)| ci),
         state.trust_proxy,
+        &state.trust_proxy_header,
     );
     if !state.submit_limiter.check(&key) {
         return Err(AppError::TooManyRequests(

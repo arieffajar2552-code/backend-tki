@@ -1820,7 +1820,7 @@ fn validate_media_ref(label: &str, raw: &str, allow_empty: bool) -> Result<(), A
         };
     }
     if has_null_byte(trimmed)
-        || trimmed.len() > 512
+        || trimmed.len() > 1024
         || trimmed.contains('\\')
         || trimmed.split('/').any(|seg| seg == "..")
     {

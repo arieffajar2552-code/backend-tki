@@ -291,9 +291,14 @@ async fn local_put_handler(
         ));
     };
     let max_upload = u64::try_from(state.max_upload_bytes).unwrap_or(250 * 1024 * 1024);
-    if expected_size == 0 || expected_size > max_upload {
+    if expected_size == 0 {
+        return Err(AppError::BadRequest(
+            "Ukuran file upload tidak boleh 0 byte.".to_owned(),
+        ));
+    }
+    if expected_size > max_upload {
         return Err(AppError::PayloadTooLarge(
-            "Ukuran file upload tidak valid atau melebihi batas.".to_owned(),
+            "Ukuran file upload melebihi batas.".to_owned(),
         ));
     }
     store

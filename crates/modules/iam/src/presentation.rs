@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, Extension, State};
 use axum::http::header::{CACHE_CONTROL, SET_COOKIE};
@@ -6,7 +7,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use tki_http_common::{client_ip_key, is_valid_request_id, AppError, RateLimiter};
+use tki_http_common::{client_ip_key_with_header, is_valid_request_id, AppError, RateLimiter};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -22,6 +23,7 @@ pub struct AuthState {
     pub login_limiter: RateLimiter,
     pub session_limiter: RateLimiter,
     pub trust_proxy: bool,
+    pub trust_proxy_header: Arc<str>,
     pub secure_cookies: bool,
 }
 
@@ -200,10 +202,11 @@ pub async fn login_handler(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(payload): Json<LoginRequest>,
 ) -> Result<(HeaderMap, Json<LoginResponse>), AppError> {
-    let key = client_ip_key(
+    let key = client_ip_key_with_header(
         &headers,
         connect_info.as_ref().map(|Extension(ci)| ci),
         state.trust_proxy,
+        &state.trust_proxy_header,
     );
     if !state.login_limiter.check(&key) {
         return Err(AppError::TooManyRequests(
@@ -256,10 +259,11 @@ pub async fn refresh_handler(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     payload: Option<Json<RefreshRequest>>,
 ) -> Result<(HeaderMap, Json<LoginResponse>), AppError> {
-    let key = client_ip_key(
+    let key = client_ip_key_with_header(
         &headers,
         connect_info.as_ref().map(|Extension(ci)| ci),
         state.trust_proxy,
+        &state.trust_proxy_header,
     );
     if !state.session_limiter.check(&key) {
         return Err(AppError::TooManyRequests(
@@ -313,10 +317,11 @@ pub async fn logout_handler(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     payload: Option<Json<LogoutRequest>>,
 ) -> Result<(StatusCode, HeaderMap), AppError> {
-    let key = client_ip_key(
+    let key = client_ip_key_with_header(
         &headers,
         connect_info.as_ref().map(|Extension(ci)| ci),
         state.trust_proxy,
+        &state.trust_proxy_header,
     );
     if !state.session_limiter.check(&key) {
         return Err(AppError::TooManyRequests(

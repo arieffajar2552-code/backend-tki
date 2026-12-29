@@ -54,9 +54,14 @@ impl MediaService {
         actor_id: Uuid,
         request_id: Option<String>,
     ) -> Result<(AssetRecord, PresignedUrl), AppError> {
-        if size_bytes == 0 || size_bytes > self.max_upload_bytes {
+        if size_bytes == 0 {
+            return Err(AppError::BadRequest(
+                "Ukuran file tidak boleh 0 byte.".to_owned(),
+            ));
+        }
+        if size_bytes > self.max_upload_bytes {
             return Err(AppError::PayloadTooLarge(format!(
-                "Ukuran file harus antara 1 dan {} bytes.",
+                "Ukuran file melebihi batas maksimum {} bytes.",
                 self.max_upload_bytes
             )));
         }

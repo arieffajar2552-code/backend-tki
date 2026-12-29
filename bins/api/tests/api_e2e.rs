@@ -1587,9 +1587,12 @@ async fn production_mode_hides_api_docs_and_sets_hsts() {
             .await
             .expect("res");
         assert_eq!(res.status(), StatusCode::NOT_FOUND, "path {doc_path}");
-        assert!(res
-            .headers()
-            .contains_key(header::STRICT_TRANSPORT_SECURITY));
+        assert_eq!(
+            res.headers()
+                .get(header::STRICT_TRANSPORT_SECURITY)
+                .and_then(|v| v.to_str().ok()),
+            Some("max-age=31536000")
+        );
     }
 
     drop(tokio::fs::remove_dir_all(&dir).await);
@@ -1598,6 +1601,20 @@ async fn production_mode_hides_api_docs_and_sets_hsts() {
 #[tokio::test]
 async fn local_upload_rejects_bad_sig_and_size_tampering_before_buffering() {
     let (app, dir) = setup_app().await;
+
+    // 0. Zero-byte PUT returns 400 Bad Request (not 413 Payload Too Large).
+    let zero_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/storage/local/object/images/empty.png?expires=0&ct=image%2Fpng&sz=0&sig=bad")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(zero_put.status(), StatusCode::BAD_REQUEST);
 
     // 1. Unauthenticated PUT with huge declared Content-Length & invalid sig fails fast with 401.
     let bad_put = app
@@ -1634,6 +1651,29 @@ async fn local_upload_rejects_bad_sig_and_size_tampering_before_buffering() {
         .as_str()
         .expect("token")
         .to_owned();
+
+    let zero_presign = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/media/presign-upload")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "kind": "image",
+                        "filename": "empty.png",
+                        "mime_type": "image/png",
+                        "size_bytes": 0
+                    })
+                    .to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(zero_presign.status(), StatusCode::BAD_REQUEST);
 
     let presign_res = app
         .clone()

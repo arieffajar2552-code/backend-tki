@@ -49,7 +49,7 @@ pub fn is_safe_href(raw: &str, allow_empty: bool) -> bool {
         return allow_empty;
     }
     if has_null_byte(trimmed)
-        || trimmed.len() > 512
+        || trimmed.len() > 1024
         || trimmed.contains('\\')
         || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
@@ -220,6 +220,15 @@ mod tests {
         assert!(!is_valid_request_id("bad id\r\nforged"));
         assert!(!is_valid_request_id(&"a".repeat(65)));
         assert!(is_safe_href("https://tamankopoindah.co.id", false));
+        let long_maps_url = format!(
+            "https://www.google.com/maps/search/?api=1&query={}",
+            "a".repeat(600)
+        );
+        assert!(is_safe_href(&long_maps_url, false));
+        assert!(!is_safe_href(
+            &format!("https://example.com/{}", "a".repeat(1024)),
+            false
+        ));
         assert!(is_safe_href("/images/hero.webp", false));
         assert!(is_safe_href("tel:+62225400000", false));
         assert!(!is_safe_href("//evil.example/x", false));
