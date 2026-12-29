@@ -100,6 +100,13 @@ pub struct AppDeps {
 }
 
 #[derive(Clone)]
+struct RailwayDeployConfig {
+    token: String,
+    service_id: String,
+    env_id: String,
+}
+
+#[derive(Clone)]
 struct CoreState {
     probe: Arc<dyn ReadinessProbe>,
     storage: Arc<dyn ObjectStorage>,
@@ -111,6 +118,7 @@ struct CoreState {
     models3d: Models3dService,
     deploy_webhook_url: Option<String>,
     local_build_command: Option<String>,
+    railway_deploy: Option<RailwayDeployConfig>,
 }
 
 #[derive(Clone)]
@@ -170,6 +178,19 @@ pub struct DashboardStatsResponse {
 /// CSRF origin guard for cookie sessions, per-route body limits, and OpenAPI Scalar docs.
 pub fn build_app(deps: AppDeps) -> Router {
     let is_prod = deps.config.env.is_production();
+    let railway_deploy = match (
+        deps.config.railway_deploy_token.clone(),
+        deps.config.railway_website_service_id.clone(),
+        deps.config.railway_website_env_id.clone(),
+    ) {
+        (Some(token), Some(service_id), Some(env_id)) => Some(RailwayDeployConfig {
+            token,
+            service_id,
+            env_id,
+        }),
+        _ => None,
+    };
+
     let core_state = CoreState {
         probe: Arc::clone(&deps.probe),
         storage: Arc::clone(&deps.storage),
@@ -181,7 +202,14 @@ pub fn build_app(deps: AppDeps) -> Router {
         models3d: deps.models3d.clone(),
         deploy_webhook_url: deps.config.deploy_webhook_url.clone(),
         local_build_command: deps.config.local_build_command.clone(),
+        railway_deploy,
     };
+
+    if deps.config.auto_publish_debounce_secs > 0
+        && (core_state.deploy_webhook_url.is_some() || core_state.railway_deploy.is_some())
+    {
+        spawn_auto_publish_watcher(core_state.clone(), deps.config.auto_publish_debounce_secs);
+    }
 
     let content_state = ContentState {
         service: deps.content.clone(),
@@ -192,12 +220,14 @@ pub fn build_app(deps: AppDeps) -> Router {
         iam: deps.iam.clone(),
         submit_limiter: RateLimiter::new(5, Duration::from_secs(60)),
         trust_proxy: deps.config.trust_proxy,
+        trust_proxy_header: Arc::from(deps.config.trust_proxy_header.as_str()),
     };
     let auth_state = AuthState {
         iam: deps.iam.clone(),
         login_limiter: RateLimiter::new(10, Duration::from_secs(60)),
         session_limiter: RateLimiter::new(30, Duration::from_secs(60)),
         trust_proxy: deps.config.trust_proxy,
+        trust_proxy_header: Arc::from(deps.config.trust_proxy_header.as_str()),
         secure_cookies: is_prod,
     };
     let max_upload_bytes =
@@ -362,9 +392,10 @@ pub fn build_app(deps: AppDeps) -> Router {
     );
 
     if is_prod {
+        // Omit `includeSubDomains; preload` until every internal subdomain is guaranteed HTTPS-only.
         router = router.layer(SetResponseHeaderLayer::overriding(
             http::header::STRICT_TRANSPORT_SECURITY,
-            HeaderValue::from_static("max-age=63072000; includeSubDomains; preload"),
+            HeaderValue::from_static("max-age=31536000"),
         ));
     }
 
@@ -686,11 +717,7 @@ async fn list_users_brief_handler(
     Ok(Json(state.iam.list_active_users().await?))
 }
 
-async fn trigger_sync_publish_handler(
-    State(state): State<CoreState>,
-    headers: HeaderMap,
-) -> Result<Json<SyncStateRecord>, AppError> {
-    let _ = require_permission(&state.iam, &headers, "content:write").await?;
+async fn execute_sync_publish(state: &CoreState) -> Result<SyncStateRecord, AppError> {
     state.content.refresh_cache().await?;
 
     if let Some(webhook) = state.deploy_webhook_url.clone() {
@@ -706,20 +733,69 @@ async fn trigger_sync_publish_handler(
             .await;
         return match res {
             Ok(resp) if resp.status().is_success() => {
-                Ok(Json(state.content.mark_sync_published("ok", None).await?))
+                state.content.mark_sync_published("ok", None).await
             }
-            Ok(resp) => Ok(Json(
+            Ok(resp) => {
                 state
                     .content
                     .mark_sync_published("error", Some(&format!("HTTP {}", resp.status())))
-                    .await?,
-            )),
-            Err(err) => Ok(Json(
+                    .await
+            }
+            Err(err) => {
                 state
                     .content
                     .mark_sync_published("error", Some(&err.to_string()))
-                    .await?,
-            )),
+                    .await
+            }
+        };
+    }
+
+    if let Some(rw) = state.railway_deploy.clone() {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let payload = json!({
+            "query": "mutation($environmentId: String!, $serviceId: String!) { serviceInstanceRedeploy(environmentId: $environmentId, serviceId: $serviceId) }",
+            "variables": {
+                "environmentId": rw.env_id,
+                "serviceId": rw.service_id,
+            }
+        })
+        .to_string();
+        let res = client
+            .post("https://backboard.railway.com/graphql/v2")
+            .header(AUTHORIZATION, format!("Bearer {}", rw.token))
+            .header(CONTENT_TYPE, "application/json")
+            .body(payload)
+            .send()
+            .await;
+        return match res {
+            Ok(resp) if resp.status().is_success() => {
+                let body = resp.text().await.unwrap_or_default();
+                if body.contains("\"errors\"") {
+                    tracing::warn!(body = %body, "railway redeploy graphql mengembalikan error");
+                    state
+                        .content
+                        .mark_sync_published("error", Some("Railway GraphQL menolak permintaan."))
+                        .await
+                } else {
+                    tracing::info!("railway redeploy website-tki dipicu");
+                    state.content.mark_sync_published("ok", None).await
+                }
+            }
+            Ok(resp) => {
+                state
+                    .content
+                    .mark_sync_published("error", Some(&format!("Railway HTTP {}", resp.status())))
+                    .await
+            }
+            Err(err) => {
+                state
+                    .content
+                    .mark_sync_published("error", Some(&err.to_string()))
+                    .await
+            }
         };
     }
 
@@ -736,26 +812,68 @@ async fn trigger_sync_publish_handler(
             .output()
             .await;
         return match output {
-            Ok(out) if out.status.success() => {
-                Ok(Json(state.content.mark_sync_published("ok", None).await?))
-            }
-            Ok(out) => Ok(Json(
+            Ok(out) if out.status.success() => state.content.mark_sync_published("ok", None).await,
+            Ok(out) => {
                 state
                     .content
                     .mark_sync_published("error", Some(&format!("Exit {}", out.status)))
-                    .await?,
-            )),
-            Err(err) => Ok(Json(
+                    .await
+            }
+            Err(err) => {
                 state
                     .content
                     .mark_sync_published("error", Some(&err.to_string()))
-                    .await?,
-            )),
+                    .await
+            }
         };
     }
 
     // 100% local mode without configured rebuild hook: cache refreshed and snapshot ready.
-    Ok(Json(state.content.mark_sync_published("ok", None).await?))
+    state.content.mark_sync_published("ok", None).await
+}
+
+fn spawn_auto_publish_watcher(state: CoreState, debounce_secs: u64) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(10));
+        let debounce = chrono::Duration::seconds(i64::try_from(debounce_secs.max(5)).unwrap_or(45));
+        let min_cooldown = chrono::Duration::seconds(60);
+        loop {
+            ticker.tick().await;
+            let Ok(sync) = state.content.get_sync_state().await else {
+                continue;
+            };
+            if !sync.dirty {
+                continue;
+            }
+            let Some(last_change) = sync.last_change_at else {
+                continue;
+            };
+            let now = chrono::Utc::now();
+            if now - last_change < debounce {
+                continue;
+            }
+            if let Some(last_pub) = sync.last_publish_at {
+                if now - last_pub < min_cooldown {
+                    continue;
+                }
+            }
+            tracing::info!(
+                pending_changes = sync.pending_changes,
+                "auto-publish memicu rebuild website statis"
+            );
+            if let Err(err) = execute_sync_publish(&state).await {
+                tracing::warn!(error = %err, "auto-publish gagal");
+            }
+        }
+    });
+}
+
+async fn trigger_sync_publish_handler(
+    State(state): State<CoreState>,
+    headers: HeaderMap,
+) -> Result<Json<SyncStateRecord>, AppError> {
+    let _ = require_permission(&state.iam, &headers, "content:write").await?;
+    Ok(Json(execute_sync_publish(&state).await?))
 }
 
 #[utoipa::path(
