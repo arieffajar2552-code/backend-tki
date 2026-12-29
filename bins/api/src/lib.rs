@@ -107,6 +107,13 @@ struct RailwayDeployConfig {
 }
 
 #[derive(Clone)]
+struct ReadinessCache {
+    checked_at: std::time::Instant,
+    status: StatusCode,
+    body: serde_json::Value,
+}
+
+#[derive(Clone)]
 struct CoreState {
     probe: Arc<dyn ReadinessProbe>,
     storage: Arc<dyn ObjectStorage>,
@@ -120,6 +127,7 @@ struct CoreState {
     local_build_command: Option<String>,
     railway_deploy: Option<RailwayDeployConfig>,
     publish_lock: Arc<tokio::sync::Mutex<Option<std::time::Instant>>>,
+    readiness_cache: Arc<tokio::sync::Mutex<Option<ReadinessCache>>>,
 }
 
 #[derive(Clone)]
@@ -205,7 +213,10 @@ pub fn build_app(deps: AppDeps) -> Router {
         local_build_command: deps.config.local_build_command.clone(),
         railway_deploy,
         publish_lock: Arc::new(tokio::sync::Mutex::new(None)),
+        readiness_cache: Arc::new(tokio::sync::Mutex::new(None)),
     };
+
+    spawn_refresh_token_reaper(deps.iam.clone());
 
     if deps.config.auto_publish_debounce_secs > 0
         && (core_state.deploy_webhook_url.is_some() || core_state.railway_deploy.is_some())
@@ -446,8 +457,13 @@ async fn cookie_csrf_origin_mw(
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     );
     let path = req.uri().path();
-    let is_cookie_session_endpoint =
-        path == "/api/v1/auth/refresh" || path == "/api/v1/auth/logout";
+    let is_cookie_session_endpoint = matches!(
+        path,
+        "/v1/auth/refresh"
+            | "/v1/auth/logout"
+            | "/api/v1/auth/refresh"
+            | "/api/v1/auth/logout"
+    );
     let has_explicit_auth = !is_cookie_session_endpoint
         && (req.headers().contains_key(AUTHORIZATION) || req.headers().contains_key("x-api-key"));
     let has_auth_cookie = req
@@ -616,6 +632,13 @@ async fn get_health_handler() -> Json<HealthResponse> {
 
 #[utoipa::path(get, path = "/api/ready", responses((status = 200), (status = 503)), tag = "system")]
 async fn get_ready_handler(State(state): State<CoreState>) -> impl IntoResponse {
+    if let Ok(guard) = state.readiness_cache.try_lock() {
+        if let Some(cached) = guard.as_ref() {
+            if cached.checked_at.elapsed() < Duration::from_secs(2) {
+                return (cached.status, Json(cached.body.clone()));
+            }
+        }
+    }
     let db_ok = state.probe.check_db().await;
     let storage_ok = state.storage.health_check().await;
     let cache_ok = state.content.is_cache_ready();
@@ -625,16 +648,40 @@ async fn get_ready_handler(State(state): State<CoreState>) -> impl IntoResponse 
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    (
-        status,
-        Json(json!({
-            "status": if ready { "ready" } else { "degraded" },
-            "database": if db_ok.is_ok() { "ok" } else { "error" },
-            "storage": if storage_ok.is_ok() { "ok" } else { "error" },
-            "cache": if cache_ok { "ok" } else { "warming" },
-            "storageBackend": state.storage.backend_name(),
-        })),
-    )
+    let body = json!({
+        "status": if ready { "ready" } else { "degraded" },
+        "database": if db_ok.is_ok() { "ok" } else { "error" },
+        "storage": if storage_ok.is_ok() { "ok" } else { "error" },
+        "cache": if cache_ok { "ok" } else { "warming" },
+        "storageBackend": state.storage.backend_name(),
+    });
+    if let Ok(mut guard) = state.readiness_cache.try_lock() {
+        *guard = Some(ReadinessCache {
+            checked_at: std::time::Instant::now(),
+            status,
+            body: body.clone(),
+        });
+    }
+    (status, Json(body))
+}
+
+fn spawn_refresh_token_reaper(iam: IamService) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(6 * 3600));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            match iam.purge_expired_refresh_tokens().await {
+                Ok(deleted) if deleted > 0 => {
+                    tracing::info!(deleted, "membersihkan refresh token kadaluwarsa");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "gagal membersihkan refresh token kadaluwarsa");
+                }
+            }
+        }
+    });
 }
 
 #[utoipa::path(

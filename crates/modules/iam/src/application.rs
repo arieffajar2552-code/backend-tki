@@ -275,19 +275,9 @@ impl IamService {
             return Err(AppError::Forbidden("Akun dinonaktifkan.".to_owned()));
         }
 
-        // Atomically revoke old token inside the same family to close concurrent refresh races.
-        let revoked_now = self
-            .repo
-            .revoke_refresh_token(record.id)
-            .await
-            .map_err(AppError::Internal)?;
-        if !revoked_now {
-            return Err(AppError::Conflict(
-                "Sesi sedang diperbarui oleh tab lain. Silakan coba lagi sebentar.".to_owned(),
-            ));
-        }
-
-        let issued = self.issue_token_pair(user, record.family_id).await?;
+        let issued = self
+            .rotate_token_pair(user, record.id, record.family_id)
+            .await?;
         self.audit
             .record(NewAuditEvent {
                 actor_id: Some(issued.user.id),
@@ -346,12 +336,10 @@ impl IamService {
         if !user.is_active {
             return Err(AppError::Forbidden("Akun dinonaktifkan.".to_owned()));
         }
-        if let Some(ver) = data.claims.ver {
-            if ver != user.token_version {
-                return Err(AppError::Unauthorized(
-                    "Sesi telah dicabut. Silakan masuk ulang.".to_owned(),
-                ));
-            }
+        if data.claims.ver != user.token_version {
+            return Err(AppError::Unauthorized(
+                "Sesi telah dicabut. Silakan masuk ulang.".to_owned(),
+            ));
         }
         Ok(AuthPrincipal {
             id: user.id,
@@ -378,27 +366,8 @@ impl IamService {
             .is_some_and(|u| u.is_active))
     }
 
-    pub fn verify_access_token(&self, token: &str) -> Result<AuthPrincipal, AppError> {
-        let mut validation = Validation::new(Algorithm::HS256);
-        validation.set_issuer(&[self.jwt_issuer.as_str()]);
-        validation.set_audience(&[JWT_AUDIENCE]);
-        let data = decode::<TokenClaims>(
-            token,
-            &DecodingKey::from_secret(self.jwt_secret.as_bytes()),
-            &validation,
-        )
-        .map_err(|_| {
-            AppError::Unauthorized("Token akses tidak valid atau kedaluwarsa.".to_owned())
-        })?;
-
-        Ok(AuthPrincipal {
-            id: data.claims.sub,
-            email: Some(data.claims.email),
-            name: data.claims.name,
-            is_api_key: false,
-            roles: data.claims.roles,
-            permissions: data.claims.permissions,
-        })
+    pub async fn purge_expired_refresh_tokens(&self) -> Result<u64, String> {
+        self.repo.purge_expired_refresh_tokens().await
     }
 
     pub async fn verify_api_key(&self, raw_key: &str) -> Result<AuthPrincipal, AppError> {
@@ -457,7 +426,7 @@ impl IamService {
             iss: (*self.jwt_issuer).clone(),
             aud: Some(JWT_AUDIENCE.to_owned()),
             jti: Some(Uuid::new_v4()),
-            ver: Some(user.token_version),
+            ver: user.token_version,
             iat,
             exp,
         };
@@ -477,6 +446,68 @@ impl IamService {
             .insert_refresh_token(Uuid::new_v4(), family_id, user.id, &token_hash, expires_at)
             .await
             .map_err(AppError::Internal)?;
+
+        Ok(IssuedTokens {
+            access_token,
+            refresh_token,
+            expires_in_secs: self.jwt_access_ttl_secs,
+            user,
+        })
+    }
+
+    async fn rotate_token_pair(
+        &self,
+        user: UserRecord,
+        old_token_id: Uuid,
+        family_id: Uuid,
+    ) -> Result<IssuedTokens, AppError> {
+        let now = Utc::now();
+        let iat = usize::try_from(now.timestamp().max(0)).unwrap_or(0);
+        let ttl = i64::try_from(self.jwt_access_ttl_secs).unwrap_or(900);
+        let exp = usize::try_from((now + Duration::seconds(ttl)).timestamp().max(0)).unwrap_or(0);
+
+        let claims = TokenClaims {
+            sub: user.id,
+            email: user.email.clone(),
+            name: user.full_name.clone(),
+            roles: user.roles.clone(),
+            permissions: user.permissions.clone(),
+            iss: (*self.jwt_issuer).clone(),
+            aud: Some(JWT_AUDIENCE.to_owned()),
+            jti: Some(Uuid::new_v4()),
+            ver: user.token_version,
+            iat,
+            exp,
+        };
+
+        let access_token = encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(self.jwt_secret.as_bytes()),
+        )
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+
+        let refresh_token = generate_opaque_token();
+        let token_hash = hash_secret_token(&refresh_token);
+        let expires_at = now + Duration::days(self.refresh_token_ttl_days.max(1));
+
+        let rotated = self
+            .repo
+            .rotate_refresh_token(
+                old_token_id,
+                Uuid::new_v4(),
+                family_id,
+                user.id,
+                &token_hash,
+                expires_at,
+            )
+            .await
+            .map_err(AppError::Internal)?;
+        if !rotated {
+            return Err(AppError::Conflict(
+                "Sesi sedang diperbarui oleh tab lain. Silakan coba lagi sebentar.".to_owned(),
+            ));
+        }
 
         Ok(IssuedTokens {
             access_token,

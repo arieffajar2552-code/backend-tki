@@ -217,6 +217,53 @@ impl IamRepository for PgIamRepository {
         Ok(res.rows_affected() == 1)
     }
 
+    async fn rotate_refresh_token(
+        &self,
+        old_id: Uuid,
+        new_id: Uuid,
+        family_id: Uuid,
+        user_id: Uuid,
+        new_token_hash: &str,
+        new_expires_at: DateTime<Utc>,
+    ) -> Result<bool, String> {
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let res = sqlx::query(
+            "UPDATE iam.refresh_tokens SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL",
+        )
+        .bind(old_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if res.rows_affected() != 1 {
+            drop(tx.rollback().await);
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO iam.refresh_tokens (id, family_id, user_id, token_hash, expires_at) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(new_id)
+        .bind(family_id)
+        .bind(user_id)
+        .bind(new_token_hash)
+        .bind(new_expires_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    async fn purge_expired_refresh_tokens(&self) -> Result<u64, String> {
+        let res = sqlx::query(
+            "DELETE FROM iam.refresh_tokens WHERE expires_at < NOW() - INTERVAL '7 days'",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(res.rows_affected())
+    }
+
     async fn revoke_refresh_family(&self, family_id: Uuid) -> Result<(), String> {
         sqlx::query(
             "UPDATE iam.refresh_tokens \

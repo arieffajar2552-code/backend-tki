@@ -340,13 +340,18 @@ impl MediaService {
             .is_some_and(|a| a.status == "pending"))
     }
 
-    pub async fn is_object_active(&self, key: &str) -> Result<bool, AppError> {
+    pub async fn active_mime_type(&self, key: &str) -> Result<Option<String>, AppError> {
         Ok(self
             .repo
             .find_by_object_key(key)
             .await
             .map_err(AppError::Internal)?
-            .is_some_and(|a| a.status == "active"))
+            .filter(|a| a.status == "active")
+            .map(|a| a.mime_type))
+    }
+
+    pub async fn is_object_active(&self, key: &str) -> Result<bool, AppError> {
+        Ok(self.active_mime_type(key).await?.is_some())
     }
 
     pub async fn list(
@@ -486,7 +491,10 @@ impl MediaService {
 
 fn validate_header_magic(kind: &str, mime_type: &str, bytes: &[u8]) -> Option<String> {
     if kind == "model3d_mesh" {
-        if bytes.len() >= 4 && &bytes[0..4] == b"glTF" {
+        if mime_type == "model/gltf-binary" {
+            if !(bytes.len() >= 4 && &bytes[0..4] == b"glTF") {
+                return Some("File .glb harus diawali header biner glTF.".to_owned());
+            }
             return None;
         }
         if mime_type == "model/gltf+json" {

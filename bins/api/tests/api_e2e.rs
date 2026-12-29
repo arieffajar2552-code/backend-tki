@@ -1334,9 +1334,28 @@ async fn defensive_security_regression_checks() {
         .expect("res");
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
+    // 5b. Cookie-session refresh rejects evil Origin even with fake Authorization header (403).
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/refresh")
+                .header(header::COOKIE, "tki_refresh=fake")
+                .header(header::ORIGIN, "https://evil.example")
+                .header(header::AUTHORIZATION, "FakeBypass")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
     // 6. X-Forwarded-For spoofing does NOT bypass inquiry rate limit when TRUST_PROXY=false.
-    // Note: the honeypot request in step 4 already consumed 1 of the 5/min quota slots!
-    for i in 0..4 {
+    // Note: steps 2 (413), 2b (400 malformed JSON), and 4 (400 honeypot) already consumed
+    // 3 of the 5/min quota slots BEFORE JSON parsing (anti-DoS ordering).
+    for i in 0..2 {
         let res = app
             .clone()
             .oneshot(

@@ -1306,6 +1306,13 @@ impl ContentService {
         validate_cluster(&input)?;
         input.id = Uuid::new_v4();
         let created = self.repo.create_cluster(&input).await.map_err(map_db_err)?;
+        if created.is_published {
+            drop(
+                self.repo
+                    .delete_redirect(&format!("/cluster/{}/", created.slug))
+                    .await,
+            );
+        }
         self.after_mutation().await;
         self.audit_event(
             actor_id,
@@ -1341,17 +1348,21 @@ impl ContentService {
             .await
             .map_err(map_db_err)?
             .ok_or_else(|| AppError::NotFound("Cluster tidak ditemukan.".to_owned()))?;
-        if let Some(old_slug) = prev_slug {
-            if old_slug != updated.slug && updated.is_published {
-                drop(
-                    self.repo
-                        .upsert_redirect(&RedirectRecord {
-                            source_path: format!("/cluster/{old_slug}/"),
-                            destination_path: format!("/cluster/{}/", updated.slug),
-                            permanent: true,
-                        })
-                        .await,
-                );
+        if updated.is_published {
+            let canonical = format!("/cluster/{}/", updated.slug);
+            drop(self.repo.delete_redirect(&canonical).await);
+            if let Some(old_slug) = prev_slug {
+                if old_slug != updated.slug {
+                    drop(
+                        self.repo
+                            .upsert_redirect(&RedirectRecord {
+                                source_path: format!("/cluster/{old_slug}/"),
+                                destination_path: canonical,
+                                permanent: true,
+                            })
+                            .await,
+                    );
+                }
             }
         }
         self.after_mutation().await;
@@ -1688,6 +1699,13 @@ impl ContentService {
         validate_article(&input)?;
         input.id = Uuid::new_v4();
         let created = self.repo.create_article(&input).await.map_err(map_db_err)?;
+        if created.is_published {
+            drop(
+                self.repo
+                    .delete_redirect(&format!("/berita/{}/", created.slug))
+                    .await,
+            );
+        }
         self.after_mutation().await;
         self.audit_event(
             actor_id,
@@ -1723,17 +1741,21 @@ impl ContentService {
             .await
             .map_err(map_db_err)?
             .ok_or_else(|| AppError::NotFound("Artikel tidak ditemukan.".to_owned()))?;
-        if let Some(old_slug) = prev_slug {
-            if old_slug != updated.slug && updated.is_published {
-                drop(
-                    self.repo
-                        .upsert_redirect(&RedirectRecord {
-                            source_path: format!("/berita/{old_slug}/"),
-                            destination_path: format!("/berita/{}/", updated.slug),
-                            permanent: true,
-                        })
-                        .await,
-                );
+        if updated.is_published {
+            let canonical = format!("/berita/{}/", updated.slug);
+            drop(self.repo.delete_redirect(&canonical).await);
+            if let Some(old_slug) = prev_slug {
+                if old_slug != updated.slug {
+                    drop(
+                        self.repo
+                            .upsert_redirect(&RedirectRecord {
+                                source_path: format!("/berita/{old_slug}/"),
+                                destination_path: canonical,
+                                permanent: true,
+                            })
+                            .await,
+                    );
+                }
             }
         }
         self.after_mutation().await;
