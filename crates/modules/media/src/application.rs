@@ -143,6 +143,18 @@ impl MediaService {
         actor_id: Uuid,
         request_id: Option<String>,
     ) -> Result<(AssetRecord, Option<String>), AppError> {
+        self.complete_upload_scoped(id, actor_id, false, request_id)
+            .await
+    }
+
+    /// Scoped upload completion enforcing object ownership and kind restrictions for `cctv:ingest`-only keys.
+    pub async fn complete_upload_scoped(
+        &self,
+        id: Uuid,
+        actor_id: Uuid,
+        is_cctv_only: bool,
+        request_id: Option<String>,
+    ) -> Result<(AssetRecord, Option<String>), AppError> {
         let asset = self
             .repo
             .find_by_id(id)
@@ -152,6 +164,12 @@ impl MediaService {
 
         if asset.status == "deleted" || asset.status == "archived" {
             return Err(AppError::NotFound("Aset tidak ditemukan.".to_owned()));
+        }
+        if is_cctv_only && (asset.kind != AssetKind::CctvClip.as_str() || asset.uploaded_by != Some(actor_id)) {
+            return Err(AppError::Forbidden(
+                "Kunci perangkat CCTV hanya dapat menyelesaikan unggahan cctv_clip miliknya sendiri."
+                    .to_owned(),
+            ));
         }
         // Idempotent early return prevents parallel complete calls from re-reading 32 MiB objects (M10).
         if asset.status == "active" {

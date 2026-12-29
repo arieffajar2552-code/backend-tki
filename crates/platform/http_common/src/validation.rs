@@ -172,21 +172,40 @@ pub fn strip_tel_prefix(raw: &str) -> String {
     s.to_owned()
 }
 
-/// Strip directory separators and unsafe characters from user-supplied filenames.
+/// Strip directory separators, consecutive dots, and unsafe characters from user-supplied filenames.
 #[must_use]
 pub fn sanitize_filename(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("file");
-    let cleaned: String = base
+    let mut cleaned: String = base
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .take(120)
         .collect();
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", ".");
+    }
     let trimmed = cleaned.trim_matches('.');
     if trimmed.is_empty() {
         "file".to_owned()
     } else {
         trimmed.to_owned()
     }
+}
+
+/// Build a safe bounded PostgreSQL `ILIKE` pattern escaping `\`, `%`, and `_`, and stripping NUL bytes.
+#[must_use]
+pub fn escape_ilike_pattern(raw: Option<&str>) -> Option<String> {
+    let s = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let clean: String = s.chars().filter(|&c| c != '\0').take(120).collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let escaped = trimmed
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    Some(format!("%{escaped}%"))
 }
 
 /// Truncate a string by Unicode scalar count.

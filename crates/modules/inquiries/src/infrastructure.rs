@@ -124,16 +124,13 @@ impl InquiryRepository for PgInquiryRepository {
         before: Option<DateTime<Utc>>,
         before_id: Option<Uuid>,
     ) -> Result<Vec<InquiryRecord>, String> {
-        let pattern = q
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("%{}%", s.replace('%', "\\%").replace('_', "\\_")));
+        let pattern = tki_http_common::escape_ilike_pattern(q);
         let rows: Vec<InquiryRow> = sqlx::query_as(
             "SELECT id, created_at, updated_at, name, phone, email, interest, request, message, \
                     consent_at, status, assigned_to, notes \
              FROM inquiries.inquiries \
              WHERE ($1::text IS NULL OR status = $1) \
-               AND ($2::text IS NULL OR (name ILIKE $2 OR phone ILIKE $2 OR email ILIKE $2 OR interest ILIKE $2 OR message ILIKE $2)) \
+               AND ($2::text IS NULL OR (name ILIKE $2 ESCAPE '\\' OR phone ILIKE $2 ESCAPE '\\' OR email ILIKE $2 ESCAPE '\\' OR interest ILIKE $2 ESCAPE '\\' OR message ILIKE $2 ESCAPE '\\')) \
                AND ($3::timestamptz IS NULL OR created_at < $3 \
                     OR ($4::uuid IS NOT NULL AND created_at = $3 AND id < $4)) \
              ORDER BY created_at DESC, id DESC \

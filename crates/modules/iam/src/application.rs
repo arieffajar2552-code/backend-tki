@@ -17,8 +17,10 @@ use uuid::Uuid;
 
 use crate::domain::{AuthPrincipal, IamRepository, TokenClaims, UserBrief, UserRecord};
 
-const MAX_FAILED_LOGIN_ATTEMPTS: i32 = 5;
+const MAX_FAILED_LOGIN_ATTEMPTS: i32 = 20;
+const MAX_IP_EMAIL_FAILURES: u32 = 5;
 const ACCOUNT_LOCK_MINUTES: i64 = 15;
+const MAX_CONCURRENT_ARGON2: usize = 8;
 const REFRESH_RACE_GRACE_SECS: i64 = 5;
 const JWT_AUDIENCE: &str = "tki-admin";
 const MAX_EMAIL_LEN: usize = 254;
@@ -47,6 +49,8 @@ pub struct IamService {
     jwt_access_ttl_secs: u64,
     refresh_token_ttl_days: i64,
     api_key_touch_limiter: RateLimiter,
+    ip_email_failure_limiter: RateLimiter,
+    argon2_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl IamService {
@@ -63,6 +67,11 @@ impl IamService {
                 1,
                 std::time::Duration::from_secs(API_KEY_TOUCH_INTERVAL_SECS),
             ),
+            ip_email_failure_limiter: RateLimiter::new(
+                MAX_IP_EMAIL_FAILURES,
+                std::time::Duration::from_secs(15 * 60),
+            ),
+            argon2_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ARGON2)),
         }
     }
 
@@ -77,6 +86,16 @@ impl IamService {
         password: &str,
         request_id: Option<String>,
     ) -> Result<IssuedTokens, AppError> {
+        self.login_from_ip(email, password, "local", request_id).await
+    }
+
+    pub async fn login_from_ip(
+        &self,
+        email: &str,
+        password: &str,
+        client_ip: &str,
+        request_id: Option<String>,
+    ) -> Result<IssuedTokens, AppError> {
         let normalized_email = email.trim().to_ascii_lowercase();
         if normalized_email.len() > MAX_EMAIL_LEN
             || !is_valid_email(&normalized_email)
@@ -88,6 +107,18 @@ impl IamService {
                 "Email atau kata sandi tidak valid.".to_owned(),
             ));
         }
+
+        let _argon_permit = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.argon2_semaphore.acquire(),
+        )
+        .await
+        .map_err(|_| {
+            AppError::TooManyRequests(
+                "Server sibuk memproses login. Coba lagi sebentar.".to_owned(),
+            )
+        })?
+        .map_err(|_| AppError::ServiceUnavailable("Layanan autentikasi tidak tersedia.".to_owned()))?;
 
         let Some(user) = self
             .repo
@@ -125,7 +156,9 @@ impl IamService {
             ));
         }
 
+        let ip_email_key = format!("{client_ip}|{normalized_email}");
         if !password_ok {
+            let _within_quota = self.ip_email_failure_limiter.check(&ip_email_key);
             drop(
                 self.repo
                     .record_failed_login(user.id, MAX_FAILED_LOGIN_ATTEMPTS, ACCOUNT_LOCK_MINUTES)
@@ -144,6 +177,13 @@ impl IamService {
                 .await;
             return Err(AppError::Unauthorized(
                 "Email atau kata sandi tidak valid.".to_owned(),
+            ));
+        }
+
+        // Enforce per-(IP, email) brute-force cooldown without locking out legitimate admins on other IPs.
+        if !self.ip_email_failure_limiter.check(&ip_email_key) {
+            return Err(AppError::TooManyRequests(
+                "Terlalu banyak percobaan gagal dari jaringan ini. Coba lagi nanti.".to_owned(),
             ));
         }
 

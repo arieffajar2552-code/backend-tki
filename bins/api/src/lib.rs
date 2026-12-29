@@ -119,6 +119,7 @@ struct CoreState {
     deploy_webhook_url: Option<String>,
     local_build_command: Option<String>,
     railway_deploy: Option<RailwayDeployConfig>,
+    publish_lock: Arc<tokio::sync::Mutex<Option<std::time::Instant>>>,
 }
 
 #[derive(Clone)]
@@ -203,6 +204,7 @@ pub fn build_app(deps: AppDeps) -> Router {
         deploy_webhook_url: deps.config.deploy_webhook_url.clone(),
         local_build_command: deps.config.local_build_command.clone(),
         railway_deploy,
+        publish_lock: Arc::new(tokio::sync::Mutex::new(None)),
     };
 
     if deps.config.auto_publish_debounce_secs > 0
@@ -443,13 +445,17 @@ async fn cookie_csrf_origin_mw(
         *req.method(),
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     );
-    let has_explicit_auth =
-        req.headers().contains_key(AUTHORIZATION) || req.headers().contains_key("x-api-key");
+    let path = req.uri().path();
+    let is_cookie_session_endpoint =
+        path == "/api/v1/auth/refresh" || path == "/api/v1/auth/logout";
+    let has_explicit_auth = !is_cookie_session_endpoint
+        && (req.headers().contains_key(AUTHORIZATION) || req.headers().contains_key("x-api-key"));
     let has_auth_cookie = req
         .headers()
-        .get(COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|raw| raw.contains("tki_access=") || raw.contains("tki_refresh="));
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|raw| raw.contains("tki_access=") || raw.contains("tki_refresh="));
 
     // Defense-in-depth CSRF check for browser cookie sessions on state-changing requests.
     if is_mutating && !has_explicit_auth && has_auth_cookie {
@@ -457,11 +463,12 @@ async fn cookie_csrf_origin_mw(
             .headers()
             .get(ORIGIN)
             .and_then(|v| v.to_str().ok())
+            .map(str::trim)
             .is_some_and(|origin| {
                 state
                     .allowed_origins
                     .iter()
-                    .any(|allowed| allowed == origin)
+                    .any(|allowed| allowed.eq_ignore_ascii_case(origin))
             });
         if !origin_ok {
             return AppError::Forbidden(
@@ -723,6 +730,7 @@ async fn execute_sync_publish(state: &CoreState) -> Result<SyncStateRecord, AppE
     if let Some(webhook) = state.deploy_webhook_url.clone() {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| AppError::Internal(e.to_string()))?;
         let res = client
@@ -753,6 +761,7 @@ async fn execute_sync_publish(state: &CoreState) -> Result<SyncStateRecord, AppE
     if let Some(rw) = state.railway_deploy.clone() {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| AppError::Internal(e.to_string()))?;
         let payload = json!({
@@ -802,27 +811,39 @@ async fn execute_sync_publish(state: &CoreState) -> Result<SyncStateRecord, AppE
     if let Some(cmd_line) = state.local_build_command.clone() {
         tracing::info!(cmd = %cmd_line, "menjalankan perintah rebuild lokal");
         #[cfg(target_os = "windows")]
-        let output = tokio::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &cmd_line])
-            .output()
-            .await;
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("powershell");
+            c.args(["-NoProfile", "-Command", &cmd_line]);
+            c
+        };
         #[cfg(not(target_os = "windows"))]
-        let output = tokio::process::Command::new("sh")
-            .args(["-c", &cmd_line])
-            .output()
-            .await;
-        return match output {
-            Ok(out) if out.status.success() => state.content.mark_sync_published("ok", None).await,
-            Ok(out) => {
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("sh");
+            c.args(["-c", &cmd_line]);
+            c
+        };
+        cmd.kill_on_drop(true);
+        let timed = tokio::time::timeout(Duration::from_secs(180), cmd.output()).await;
+        return match timed {
+            Ok(Ok(out)) if out.status.success() => {
+                state.content.mark_sync_published("ok", None).await
+            }
+            Ok(Ok(out)) => {
                 state
                     .content
                     .mark_sync_published("error", Some(&format!("Exit {}", out.status)))
                     .await
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 state
                     .content
                     .mark_sync_published("error", Some(&err.to_string()))
+                    .await
+            }
+            Err(_) => {
+                state
+                    .content
+                    .mark_sync_published("error", Some("Batas waktu rebuild 180 detik terlampaui."))
                     .await
             }
         };
@@ -872,8 +893,43 @@ async fn trigger_sync_publish_handler(
     State(state): State<CoreState>,
     headers: HeaderMap,
 ) -> Result<Json<SyncStateRecord>, AppError> {
-    let _ = require_permission(&state.iam, &headers, "content:write").await?;
-    Ok(Json(execute_sync_publish(&state).await?))
+    let principal = require_permission(&state.iam, &headers, "content:write").await?;
+    let mut guard = state
+        .publish_lock
+        .try_lock()
+        .map_err(|_| AppError::Conflict("Proses sinkronisasi lain sedang berjalan.".to_owned()))?;
+    let has_external_hook = state.deploy_webhook_url.is_some()
+        || state.railway_deploy.is_some()
+        || state.local_build_command.is_some();
+    if has_external_hook {
+        if let Some(prev) = *guard {
+            if prev.elapsed() < Duration::from_secs(15) {
+                return Err(AppError::TooManyRequests(
+                    "Sinkronisasi baru saja dijalankan. Tunggu 15 detik sebelum memicu ulang."
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    *guard = Some(std::time::Instant::now());
+    let result = execute_sync_publish(&state).await?;
+    state
+        .audit
+        .record(tki_audit::NewAuditEvent {
+            actor_id: Some(principal.id),
+            actor_type: if principal.is_api_key {
+                tki_audit::AuditActorType::ApiKey
+            } else {
+                tki_audit::AuditActorType::User
+            },
+            action: "content.sync.publish".to_owned(),
+            resource_type: "sync_state".to_owned(),
+            resource_id: Some("1".to_owned()),
+            summary: json!({ "status": result.last_publish_status }),
+            request_id: tki_iam::presentation::request_id_from(&headers),
+        })
+        .await;
+    Ok(Json(result))
 }
 
 #[utoipa::path(

@@ -165,9 +165,13 @@ pub async fn complete_upload_handler(
     Path(id): Path<Uuid>,
 ) -> Result<Json<CompleteUploadResponse>, AppError> {
     let principal = require_permission(&state.iam, &headers, "media:write").await?;
+    let is_cctv_only = principal.has_permission("cctv:ingest")
+        && !principal.has_permission("*")
+        && !principal.has_permission("media:read")
+        && !principal.has_permission("content:write");
     let (asset, public_url) = state
         .service
-        .complete_upload(id, principal.id, request_id_from(&headers))
+        .complete_upload_scoped(id, principal.id, is_cctv_only, request_id_from(&headers))
         .await?;
     Ok(Json(CompleteUploadResponse { asset, public_url }))
 }

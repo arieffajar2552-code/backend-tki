@@ -1,10 +1,6 @@
-﻿target/
-data/
+/target
+/data
 .env
 .env.*
-!.env.example
 *.log
-*.sqlite*
-*.key
-*.pem
-.DS_Store
+

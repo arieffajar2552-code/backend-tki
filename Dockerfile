@@ -1,4 +1,4 @@
-﻿# Multi-stage Dockerfile untuk Railway Singapore & Server Kantor (On-Premise)
+# Multi-stage Dockerfile untuk Railway Singapore & Server Kantor (On-Premise)
 # Menggunakan cargo-chef agar dependensi Rust ter-cache cepat antar rebuild.
 
 FROM rust:1-bookworm AS chef
